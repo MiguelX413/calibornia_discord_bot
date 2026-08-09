@@ -22,10 +22,7 @@ pub(crate) async fn member_joined(ctx: &Context, member: Member) -> Result<()> {
         welcome_msg.clone()
     };
 
-    member
-        .add_roles(&ctx.http, DEFAULT_JOIN_ROLES)
-        .await
-        .context("adding default roles")?;
+    add_default_roles(ctx, &member).await;
 
     let (channel_result, dm_result) = tokio::join!(
         GENERAL.say(&ctx.http, channel_msg),
@@ -40,6 +37,36 @@ pub(crate) async fn member_joined(ctx: &Context, member: Member) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn add_default_roles(ctx: &Context, member: &Member) {
+    let (available_roles, missing_roles): (Vec<_>, Vec<_>) = {
+        let Some(guild) = GUILD.to_guild_cached(&ctx.cache) else {
+            warn!(user = %member.user.id, "guild is not cached; skipping default roles");
+            return;
+        };
+
+        DEFAULT_JOIN_ROLES
+            .iter()
+            .copied()
+            .partition(|role| guild.roles.contains_key(role))
+    };
+
+    if !missing_roles.is_empty() {
+        warn!(
+            user = %member.user.id,
+            roles = ?missing_roles,
+            "configured default roles no longer exist"
+        );
+    }
+
+    if available_roles.is_empty() {
+        return;
+    }
+
+    if let Err(err) = member.add_roles(&ctx.http, &available_roles).await {
+        warn!(?err, user = %member.user.id, "failed to add default roles");
+    }
 }
 
 pub(crate) async fn member_left(
