@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub(crate) async fn member_joined(ctx: &Context, member: Member) -> Result<()> {
-    let member_count = member_counts(ctx)?.non_bot;
+    let member_count = member_counts(ctx).await?.non_bot;
     let welcome_msg = format!(
         "Welcome to hell, {}! We now number {member_count}! Check out <#{}> and <#{}> to get verified and check out <id:customize> to get roles!",
         member.mention(),
@@ -74,13 +74,7 @@ pub(crate) async fn member_left(
     user: User,
     _member_data_if_available: Option<Member>,
 ) -> Result<()> {
-    let count = match fetch_member_counts(ctx).await {
-        Ok(counts) => counts.non_bot,
-        Err(err) => {
-            warn!(?err, "failed to fetch current member count; using cache");
-            member_counts(ctx)?.non_bot
-        }
-    };
+    let count = member_counts(ctx).await?.non_bot;
 
     GENERAL
         .say(
@@ -119,7 +113,17 @@ pub(crate) struct MemberCounts {
     pub(crate) total: usize,
 }
 
-pub(crate) fn member_counts(ctx: &Context) -> Result<MemberCounts> {
+pub(crate) async fn member_counts(ctx: &Context) -> Result<MemberCounts> {
+    match fetch_member_counts(ctx).await {
+        Ok(counts) => Ok(counts),
+        Err(err) => {
+            warn!(?err, "failed to fetch current member count; using cache");
+            cached_member_counts(ctx)
+        }
+    }
+}
+
+fn cached_member_counts(ctx: &Context) -> Result<MemberCounts> {
     let guild = GUILD
         .to_guild_cached(&ctx.cache)
         .ok_or_else(|| anyhow!("guild is not cached"))?;

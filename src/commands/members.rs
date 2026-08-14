@@ -46,7 +46,7 @@ pub(super) async fn handle_list_unverified(
 }
 
 pub(super) async fn handle_member_count(ctx: &Context, command: &CommandInteraction) -> Result<()> {
-    let counts = member_counts(ctx)?;
+    let counts = member_counts(ctx).await?;
     respond_ephemeral(
         ctx,
         command,
