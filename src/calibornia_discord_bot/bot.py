@@ -13,6 +13,8 @@ from emoji import emoji_list
 from .config import load_config
 from .dm_consent import DmConsent
 
+logger = logging.getLogger(__name__)
+
 GUILD = 980962249550213170
 
 CHANNELS = {
@@ -80,8 +82,20 @@ def _has_role(member: discord.Member, role_id: int) -> bool:
     return any(role.id == role_id for role in member.roles)
 
 
-def _member_role(member: discord.Member, role_name: str) -> discord.Role:
-    return _role(member.guild, ROLES[role_name])
+async def _add_default_roles(member: discord.Member) -> None:
+    roles = []
+    for name in DEFAULT_JOIN_ROLE_NAMES:
+        role = member.guild.get_role(ROLES[name])
+        if role is None:
+            logger.warning("Default role %s (%s) no longer exists", name, ROLES[name])
+        else:
+            roles.append(role)
+
+    if roles:
+        try:
+            await member.add_roles(*roles)
+        except discord.HTTPException as exc:
+            logger.warning("Failed to add default roles for %s: %s", member.id, exc)
 
 
 def _set_embed_author(embed: discord.Embed, user: EmbedAuthor) -> None:
@@ -181,12 +195,7 @@ class DaveBot(discord.Bot):
                 else welcome_msg
             ),
             member.send(welcome_msg),
-            member.add_roles(
-                *(
-                    _member_role(member, role_name)
-                    for role_name in DEFAULT_JOIN_ROLE_NAMES
-                )
-            ),
+            _add_default_roles(member),
         )
 
     async def on_member_remove(self, member: discord.Member) -> None:

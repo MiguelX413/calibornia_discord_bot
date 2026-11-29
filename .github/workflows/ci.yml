@@ -35,7 +35,7 @@ jobs:
       - name: Type-check with mypy
         run: uv run mypy
 
-      - name: Test DM forwarding and unforwarding
+      - name: Run tests
         run: uv run python -m unittest discover -s tests -v
 
       - name: Verify syntax
