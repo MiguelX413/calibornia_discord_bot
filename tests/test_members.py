@@ -1,4 +1,5 @@
 import unittest
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -75,6 +76,46 @@ class MemberJoinTests(unittest.IsolatedAsyncioTestCase):
             "<@123> is number 413... the holy number..."
         )
         self.assertIn("We now number 413!", self.member.send.await_args.args[0])
+
+
+class ListUnverifiedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_list_gets_a_private_response(self):
+        verified = SimpleNamespace(
+            bot=False,
+            joined_at=datetime(2026, 1, 1, tzinfo=UTC),
+            roles=[SimpleNamespace(id=bot.ROLES["member"])],
+        )
+        bot_member = SimpleNamespace(bot=True)
+        for members in ([], [verified, bot_member]):
+            with self.subTest(members=members):
+                ctx = SimpleNamespace(
+                    guild=SimpleNamespace(members=members), respond=AsyncMock()
+                )
+                await bot.list_unverified.callback(ctx)
+                ctx.respond.assert_awaited_once_with(
+                    "All clear! No unverified members to list. :)", ephemeral=True
+                )
+
+    async def test_nonempty_list_keeps_join_order_and_private_response(self):
+        older = SimpleNamespace(
+            bot=False,
+            roles=[],
+            mention="<@123>",
+            joined_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        newer = SimpleNamespace(
+            bot=False,
+            roles=[],
+            mention="<@456>",
+            joined_at=datetime(2026, 1, 2, tzinfo=UTC),
+        )
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(members=[newer, older]), respond=AsyncMock()
+        )
+        await bot.list_unverified.callback(ctx)
+        ctx.respond.assert_awaited_once_with(
+            "<@123>: <t:1767225600>\n<@456>: <t:1767312000>", ephemeral=True
+        )
 
 
 if __name__ == "__main__":

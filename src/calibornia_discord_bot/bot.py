@@ -519,6 +519,12 @@ async def list_unverified(ctx: discord.ApplicationContext) -> None:
         ),
         key=lambda member: member.joined_at or datetime.min.replace(tzinfo=UTC),
     )
+    if not unverified_members:
+        await ctx.respond(
+            "All clear! No unverified members to list. :)", ephemeral=True
+        )
+        return
+
     entries = (
         f"{member.mention}: {format_dt(member.joined_at)}"
         for member in unverified_members
