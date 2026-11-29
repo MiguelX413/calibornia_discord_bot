@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use serenity::all::{Context, CreateAttachment, CreateMessage, Message};
+use serenity::all::{Context, CreateAttachment, CreateMessage, Message, MessageId};
 
 use crate::{
     embeds::new_message_embed,
@@ -7,11 +7,7 @@ use crate::{
     ids::{DAVEBOT, SPAM},
 };
 
-pub(crate) async fn forward_dm(ctx: &Context, message: &Message) -> Result<()> {
-    if message.author.bot || message.guild_id.is_some() {
-        return Ok(());
-    }
-
+pub(crate) async fn forward_dm(ctx: &Context, message: &Message) -> Result<MessageId> {
     let mut files = Vec::with_capacity(message.attachments.len());
     for attachment in &message.attachments {
         let bytes = attachment
@@ -32,13 +28,15 @@ pub(crate) async fn forward_dm(ctx: &Context, message: &Message) -> Result<()> {
         .files(files.clone())
         .sticker_ids(sticker_ids);
 
-    if let Err(err) = DAVEBOT.send_message(&ctx.http, builder).await {
-        if message.sticker_items.is_empty() {
-            return Err(err).context("forwarding DM");
-        }
+    let forwarded = match DAVEBOT.send_message(&ctx.http, builder).await {
+        Ok(forwarded) => forwarded,
+        Err(err) => {
+            if message.sticker_items.is_empty() {
+                return Err(err).context("forwarding DM");
+            }
 
-        let sticker_list = format!("{:?}", message.sticker_items);
-        DAVEBOT
+            let sticker_list = format!("{:?}", message.sticker_items);
+            DAVEBOT
             .send_message(
                 &ctx.http,
                 CreateMessage::new()
@@ -49,10 +47,11 @@ pub(crate) async fn forward_dm(ctx: &Context, message: &Message) -> Result<()> {
                     .files(files),
             )
             .await
-            .with_context(|| format!("forwarding DM without stickers after error: {err}"))?;
-    }
+            .with_context(|| format!("forwarding DM without stickers after error: {err}"))?
+        }
+    };
 
-    Ok(())
+    Ok(forwarded.id)
 }
 
 pub(crate) async fn react_to_triggers(ctx: &Context, message: &Message) -> Result<()> {

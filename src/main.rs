@@ -1,5 +1,7 @@
 mod commands;
 mod config;
+mod dm_consent;
+mod dm_notice_store;
 mod embeds;
 mod emoji;
 mod handler;
@@ -31,7 +33,7 @@ async fn main() -> Result<()> {
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_MESSAGE_REACTIONS;
     let mut client = Client::builder(config.discord_token, intents)
-        .event_handler(Handler)
+        .event_handler(Handler::new().await?)
         .await
         .context("creating Discord client")?;
 

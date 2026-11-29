@@ -3,3 +3,7 @@
 
 # Rust build output
 target/
+
+# Persisted first-DM disclosure recipients
+dm-notices.sqlite3
+dm-notices.sqlite3-*
