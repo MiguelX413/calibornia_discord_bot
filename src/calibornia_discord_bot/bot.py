@@ -5,7 +5,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 import discord
-from discord.ext.commands import has_any_role
+from discord.ext import commands
 from discord.utils import format_dt
 from emoji import emoji_list
 
@@ -162,6 +162,49 @@ async def _on_message_react(bot: discord.Bot, message: discord.Message) -> None:
         await message.add_reaction(_emoji(emoji))
 
 
+async def _report_command_error(
+    interaction: discord.Interaction, error: Exception
+) -> None:
+    if isinstance(error, discord.ApplicationCommandInvokeError):
+        error = error.original
+    if isinstance(error, commands.NoPrivateMessage):
+        text = "This one's for the server! Try it in Calibornia."
+    elif isinstance(error, commands.MissingAnyRole):
+        text = "This one's for the Calibornia staff! Ask a mod if you need a hand."
+    elif isinstance(error, (commands.CheckFailure, discord.CheckFailure)):
+        text = "You can't use that command here. Ask a mod if you need a hand!"
+    elif isinstance(error, commands.UserInputError):
+        text = "I couldn't use those options. Double-check them and give it another go!"
+    elif isinstance(error, discord.Forbidden):
+        text = (
+            "I'm missing permission to finish that. "
+            "Please check what went through before trying again."
+        )
+    elif isinstance(error, discord.NotFound):
+        text = (
+            "I couldn't find that user, message, or channel. It may be gone now. "
+            "Please check what went through before trying again."
+        )
+    else:
+        text = (
+            "Oops, something went sideways! Please check what went through "
+            "before trying again. Ask staff for a hand if it keeps happening."
+        )
+    if isinstance(
+        error, (discord.HTTPException, discord.CheckFailure, commands.CommandError)
+    ):
+        logger.warning("Interaction %s failed: %s", interaction.id, error)
+    else:
+        logger.error("Interaction %s failed", interaction.id, exc_info=error)
+    try:
+        if interaction.response.is_done():
+            await interaction.edit_original_response(content=text, view=None)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException as exc:
+        logger.warning("Couldn't send the command error response: %s", exc)
+
+
 class DaveBot(discord.Bot):
     def __init__(self, **options: Any) -> None:
         super().__init__(**options)
@@ -170,6 +213,16 @@ class DaveBot(discord.Bot):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if not await self.dm_forwarding.handle_interaction(self, interaction):
             await super().on_interaction(interaction)
+
+    async def on_application_command_error(
+        self, ctx: discord.ApplicationContext, error: Exception
+    ) -> None:
+        await _report_command_error(ctx.interaction, error)
+
+    async def on_view_error(
+        self, error: Exception, item: Any, interaction: discord.Interaction
+    ) -> None:
+        await _report_command_error(interaction, error)
 
     async def on_message(self, message: discord.Message) -> None:
         await asyncio.gather(
@@ -331,7 +384,7 @@ def _sent_message_embed(
     return embed
 
 
-staff_only = has_any_role(ROLES["mod"], ROLES["admin"])
+staff_only = commands.has_any_role(ROLES["mod"], ROLES["admin"])
 
 
 async def msg(
@@ -349,21 +402,36 @@ async def msg(
         await ctx.respond("Lmao why did u try to message me", ephemeral=True)
         return
 
+    await ctx.defer(ephemeral=True)
     try:
         sent = await messageable.send(message)
-    except discord.ApplicationCommandInvokeError as exc:
-        await ctx.respond(f"Error:\n{exc}", ephemeral=True)
-        raise
+    except discord.HTTPException as exc:
+        logger.warning("Couldn't send a staff message: %s", exc)
+        if isinstance(exc, discord.Forbidden):
+            text = (
+                "I couldn't send that. Their DMs may be closed, "
+                "or I may be missing permission to post there."
+            )
+        elif isinstance(exc, discord.NotFound):
+            text = "I couldn't find that destination. It may be gone now."
+        else:
+            text = (
+                "Discord didn't confirm the send. Please check the destination "
+                "before trying again so we don't send it twice!"
+            )
+        await ctx.edit(content=text)
+        return
 
-    embed = _sent_message_embed(
-        sent,
-        author=ctx.user,
-        target=_target_label(messageable),
-    )
-    await asyncio.gather(
-        _text_channel(dave_bot, CHANNELS["davebot"]).send(embed=embed),
-        ctx.respond("Sent", ephemeral=True),
-    )
+    try:
+        embed = _sent_message_embed(
+            sent, author=ctx.user, target=_target_label(messageable)
+        )
+        await _text_channel(dave_bot, CHANNELS["davebot"]).send(embed=embed)
+    except (discord.HTTPException, RuntimeError) as exc:
+        logger.warning("Staff message was sent, but logging failed: %s", exc)
+        await ctx.edit(content="Sent! I couldn't add it to the staff log, though.")
+        return
+    await ctx.edit(content="Sent! :)")
 
 
 message_cmds = dave_bot.create_group("message", "Sends messages as bot")
@@ -390,10 +458,50 @@ async def channel(
 
 
 async def _set_verified_roles(member: discord.Member, guild: discord.Guild) -> None:
-    await asyncio.gather(
-        member.add_roles(_role(guild, ROLES["member"])),
-        member.remove_roles(_role(guild, ROLES["unverified"])),
+    verified = _role(guild, ROLES["member"])
+    unverified = _role(guild, ROLES["unverified"])
+    await asyncio.gather(member.add_roles(verified), member.remove_roles(unverified))
+
+
+async def _verification_followups(
+    member: discord.Member,
+    staff: EmbedAuthor,
+    message: discord.Message | None = None,
+) -> str:
+    async def log() -> None:
+        channel = _text_channel(dave_bot, CHANNELS["modlog"])
+        if message is None:
+            await channel.send(
+                f"{staff.mention} verified {member.mention} without an intro"
+            )
+        else:
+            await channel.send(
+                f"{staff.mention} verified {member.mention}",
+                embed=_new_message_embed(message),
+            )
+
+    async def react() -> None:
+        if message is not None:
+            await message.add_reaction(_emoji("thumbsupdirk"))
+
+    results = await asyncio.gather(
+        member.send(VERIFICATION_WELCOME), log(), react(), return_exceptions=True
     )
+    notes = ["Verified! :)"]
+    failures = (
+        "I couldn't DM them, though.",
+        "I couldn't write the mod log; please let the other staff know.",
+        "I couldn't add the reaction to their intro.",
+    )
+    for result, note in zip(results, failures, strict=True):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, Exception):
+            logger.warning("Verification of %s: %s (%s)", member.id, note, result)
+            if not isinstance(result, (discord.HTTPException, RuntimeError)):
+                logger.error("Unexpected verification follow-up error", exc_info=result)
+            notes.append(note)
+    return "\n".join(notes)
 
 
 class VerificationView(discord.ui.View):
@@ -421,18 +529,10 @@ class VerificationView(discord.ui.View):
             )
             return
 
+        await interaction.response.defer(ephemeral=True, invisible=False)
         await _set_verified_roles(self.member, interaction.guild)
-        await asyncio.gather(
-            self.member.send(VERIFICATION_WELCOME),
-            interaction.response.send_message(
-                str(_emoji("thumbsupdirk")),
-                ephemeral=True,
-            ),
-            _text_channel(dave_bot, CHANNELS["modlog"]).send(
-                f"{interaction.user.mention} verified"
-                f" {self.member.mention} without an intro",
-            ),
-        )
+        result = await _verification_followups(self.member, interaction.user)
+        await interaction.edit_original_response(content=result)
 
 
 async def _verify(
@@ -441,7 +541,10 @@ async def _verify(
     message: discord.Message | None = None,
 ) -> None:
     if ctx.guild is None:
-        raise RuntimeError("Verification commands must run in a guild")
+        await ctx.respond(
+            "This one's for the server! Try it in Calibornia.", ephemeral=True
+        )
+        return
     if member.id == dave_bot.application_id:
         await ctx.respond("You can't verify me!", ephemeral=True)
         return
@@ -459,16 +562,10 @@ async def _verify(
         )
         return
 
+    await ctx.defer(ephemeral=True)
     await _set_verified_roles(member, ctx.guild)
-    await asyncio.gather(
-        member.send(VERIFICATION_WELCOME),
-        ctx.respond(str(_emoji("thumbsupdirk")), ephemeral=True),
-        _text_channel(dave_bot, CHANNELS["modlog"]).send(
-            f"{ctx.user.mention} verified {member.mention}",
-            embed=_new_message_embed(message),
-        ),
-        message.add_reaction(_emoji("thumbsupdirk")),
-    )
+    result = await _verification_followups(member, ctx.user, message)
+    await ctx.edit(content=result)
 
 
 @dave_bot.user_command(name="Verify without intro", guild_ids=[GUILD])
@@ -490,7 +587,10 @@ async def msg_verify(ctx: discord.ApplicationContext, message: discord.Message) 
 @staff_only
 async def list_unverified(ctx: discord.ApplicationContext) -> None:
     if ctx.guild is None:
-        raise RuntimeError("This command must run in a guild")
+        await ctx.respond(
+            "This one's for the server! Try it in Calibornia.", ephemeral=True
+        )
+        return
 
     unverified_members = sorted(
         (
@@ -522,7 +622,10 @@ async def list_unverified(ctx: discord.ApplicationContext) -> None:
 )
 async def member_count(ctx: discord.ApplicationContext) -> None:
     if ctx.guild is None:
-        raise RuntimeError("This command must run in a guild")
+        await ctx.respond(
+            "This one's for the server! Try it in Calibornia.", ephemeral=True
+        )
+        return
     await ctx.respond(
         f"There are currently {non_bot_member_count(ctx.guild.members)}"
         f" non-bot members out of {len(ctx.guild.members)}"
