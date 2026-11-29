@@ -2,7 +2,6 @@
 import asyncio
 import logging
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 import discord
@@ -41,6 +40,7 @@ ROLES = {
 }
 
 JOIN_LEAVE_MSG_CHANNEL = CHANNELS["general"]
+VERIFICATION_WELCOME = "You're verified! Welcome to Calibornia! :)"
 
 type MessageTarget = discord.abc.Messageable
 type EmbedAuthor = discord.User | discord.Member
@@ -291,14 +291,15 @@ def _chunk_lines(lines: Iterable[str], limit: int = 2000) -> list[str]:
 
     for line in lines:
         line_length = len(line)
-        separator_length = 1 if pending_lines else 0
-        if pending_lines and pending_length + separator_length + line_length > limit:
+        added_length = line_length + bool(pending_lines)
+        if pending_lines and pending_length + added_length > limit:
             chunks.append("\n".join(pending_lines))
             pending_lines = []
             pending_length = 0
+            added_length = line_length
 
         pending_lines.append(line)
-        pending_length += line_length + (1 if len(pending_lines) > 1 else 0)
+        pending_length += added_length
 
     if pending_lines:
         chunks.append("\n".join(pending_lines))
@@ -388,6 +389,13 @@ async def channel(
     await msg(ctx, channel, message)
 
 
+async def _set_verified_roles(member: discord.Member, guild: discord.Guild) -> None:
+    await asyncio.gather(
+        member.add_roles(_role(guild, ROLES["member"])),
+        member.remove_roles(_role(guild, ROLES["unverified"])),
+    )
+
+
 class VerificationView(discord.ui.View):
     member: discord.Member
 
@@ -413,12 +421,9 @@ class VerificationView(discord.ui.View):
             )
             return
 
+        await _set_verified_roles(self.member, interaction.guild)
         await asyncio.gather(
-            self.member.add_roles(_role(interaction.guild, ROLES["member"])),
-            self.member.remove_roles(_role(interaction.guild, ROLES["unverified"])),
-        )
-        await asyncio.gather(
-            self.member.send("You're verified! Welcome to Calibornia! :)"),
+            self.member.send(VERIFICATION_WELCOME),
             interaction.response.send_message(
                 str(_emoji("thumbsupdirk")),
                 ephemeral=True,
@@ -454,12 +459,9 @@ async def _verify(
         )
         return
 
+    await _set_verified_roles(member, ctx.guild)
     await asyncio.gather(
-        member.add_roles(_role(ctx.guild, ROLES["member"])),
-        member.remove_roles(_role(ctx.guild, ROLES["unverified"])),
-    )
-    await asyncio.gather(
-        member.send("You're verified! Welcome to Calibornia! :)"),
+        member.send(VERIFICATION_WELCOME),
         ctx.respond(str(_emoji("thumbsupdirk")), ephemeral=True),
         _text_channel(dave_bot, CHANNELS["modlog"]).send(
             f"{ctx.user.mention} verified {member.mention}",
@@ -492,13 +494,13 @@ async def list_unverified(ctx: discord.ApplicationContext) -> None:
 
     unverified_members = sorted(
         (
-            member
+            (joined_at, member)
             for member in ctx.guild.members
             if not member.bot
-            and member.joined_at is not None
+            and (joined_at := member.joined_at) is not None
             and not _has_role(member, ROLES["member"])
         ),
-        key=lambda member: member.joined_at or datetime.min.replace(tzinfo=UTC),
+        key=lambda entry: entry[0],
     )
     if not unverified_members:
         await ctx.respond(
@@ -507,9 +509,8 @@ async def list_unverified(ctx: discord.ApplicationContext) -> None:
         return
 
     entries = (
-        f"{member.mention}: {format_dt(member.joined_at)}"
-        for member in unverified_members
-        if member.joined_at is not None
+        f"{member.mention}: {format_dt(joined_at)}"
+        for joined_at, member in unverified_members
     )
     for chunk in _chunk_lines(entries):
         await ctx.respond(chunk, ephemeral=True)

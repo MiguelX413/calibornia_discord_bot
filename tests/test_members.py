@@ -86,7 +86,8 @@ class ListUnverifiedTests(unittest.IsolatedAsyncioTestCase):
             roles=[SimpleNamespace(id=bot.ROLES["member"])],
         )
         bot_member = SimpleNamespace(bot=True)
-        for members in ([], [verified, bot_member]):
+        unknown_join_date = SimpleNamespace(bot=False, joined_at=None, roles=[])
+        for members in ([], [verified, bot_member, unknown_join_date]):
             with self.subTest(members=members):
                 ctx = SimpleNamespace(
                     guild=SimpleNamespace(members=members), respond=AsyncMock()
