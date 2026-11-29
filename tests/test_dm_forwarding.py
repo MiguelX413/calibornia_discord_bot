@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 
 from calibornia_discord_bot import bot
-from calibornia_discord_bot.dm_consent import (
+from calibornia_discord_bot.dm_forwarding import (
     NOTICE,
     UNFORWARDED,
-    DmConsent,
+    DmForwarding,
     DmNoticeStore,
 )
 
@@ -25,12 +25,12 @@ def http_error(cls=discord.Forbidden, code=50013, status=403):
     )
 
 
-class DmConsentTests(unittest.IsolatedAsyncioTestCase):
+class DmForwardingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "notices.sqlite3"
-        self.consent = DmConsent(900, self.path)
+        self.forwarding = DmForwarding(900, self.path)
         self.notice = SimpleNamespace(edit=AsyncMock())
         self.message = SimpleNamespace(
             author=SimpleNamespace(id=123, bot=False),
@@ -65,63 +65,65 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
             return self.staff_copy
 
         self.message.channel.send.side_effect = send_notice
-        await self.consent.forward(self.message, forward)
+        await self.forwarding.forward(self.message, forward)
         self.assertEqual(events, ["notice", "forward"])
         self.message.channel.send.assert_awaited_once_with(NOTICE)
         view = self.notice.edit.await_args.kwargs["view"]
         self.assertEqual(view.children[0].custom_id, "dm_unforward:123:456")
         self.assertEqual(view.children[0].label, "Unforward first message")
-        self.assertTrue(await self.consent.store.contains(123))
+        self.assertTrue(await self.forwarding.store.contains(123))
 
     async def test_later_dms_and_restart_do_not_repeat_disclosure(self):
-        await self.consent.forward(self.message, self.forward)
-        await DmConsent(900, self.path).forward(self.message, self.forward)
+        await self.forwarding.forward(self.message, self.forward)
+        await DmForwarding(900, self.path).forward(self.message, self.forward)
         self.message.channel.send.assert_awaited_once()
         self.assertEqual(self.forward.await_count, 2)
 
     async def test_simultaneous_first_dms_only_disclose_once(self):
         await asyncio.gather(
-            *(self.consent.forward(self.message, self.forward) for _ in range(5))
+            *(self.forwarding.forward(self.message, self.forward) for _ in range(5))
         )
         self.message.channel.send.assert_awaited_once()
         self.assertEqual(self.forward.await_count, 5)
 
     async def test_guild_messages_and_bots_are_not_forwarded(self):
         self.message.guild = object()
-        await self.consent.forward(self.message, self.forward)
+        await self.forwarding.forward(self.message, self.forward)
         self.message.guild = None
         self.message.author.bot = True
-        await self.consent.forward(self.message, self.forward)
+        await self.forwarding.forward(self.message, self.forward)
         self.message.channel.send.assert_not_awaited()
         self.forward.assert_not_awaited()
 
     async def test_failed_disclosure_does_not_forward_or_record(self):
         self.message.channel.send.side_effect = http_error()
         with self.assertRaises(discord.Forbidden):
-            await self.consent.forward(self.message, self.forward)
+            await self.forwarding.forward(self.message, self.forward)
         self.forward.assert_not_awaited()
-        self.assertFalse(await self.consent.store.contains(123))
+        self.assertFalse(await self.forwarding.store.contains(123))
 
     async def test_failed_forward_does_not_record_and_next_dm_retries(self):
         self.forward.side_effect = http_error()
         with self.assertRaises(discord.Forbidden):
-            await self.consent.forward(self.message, self.forward)
-        self.assertFalse(await self.consent.store.contains(123))
+            await self.forwarding.forward(self.message, self.forward)
+        self.assertFalse(await self.forwarding.store.contains(123))
         self.forward.side_effect = None
-        await self.consent.forward(self.message, self.forward)
-        self.assertTrue(await self.consent.store.contains(123))
+        await self.forwarding.forward(self.message, self.forward)
+        self.assertTrue(await self.forwarding.store.contains(123))
 
     async def test_button_failure_removes_staff_copy_and_does_not_record(self):
         self.notice.edit.side_effect = http_error()
         with self.assertRaises(discord.Forbidden):
-            await self.consent.forward(self.message, self.forward)
+            await self.forwarding.forward(self.message, self.forward)
         self.staff_copy.delete.assert_awaited_once()
-        self.assertFalse(await self.consent.store.contains(123))
+        self.assertFalse(await self.forwarding.store.contains(123))
 
     async def test_unwritable_database_prevents_undisclosed_forwarding(self):
-        consent = DmConsent(900, Path(self.temp.name) / "missing" / "notices.sqlite3")
+        forwarding = DmForwarding(
+            900, Path(self.temp.name) / "missing" / "notices.sqlite3"
+        )
         with self.assertRaises(sqlite3.OperationalError):
-            await consent.forward(self.message, self.forward)
+            await forwarding.forward(self.message, self.forward)
         self.forward.assert_not_awaited()
         self.message.channel.send.assert_not_awaited()
 
@@ -130,7 +132,7 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
             self.interaction.response.defer.assert_awaited_once()
 
         self.staff_copy.delete.side_effect = delete
-        handled = await DmConsent(900, self.path).handle_interaction(
+        handled = await DmForwarding(900, self.path).handle_interaction(
             self.client, self.interaction
         )
         self.assertTrue(handled)
@@ -143,9 +145,9 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_unforward_does_not_disable_future_forwarding(self):
-        await self.consent.forward(self.message, self.forward)
-        await self.consent.handle_interaction(self.client, self.interaction)
-        await self.consent.forward(self.message, self.forward)
+        await self.forwarding.forward(self.message, self.forward)
+        await self.forwarding.handle_interaction(self.client, self.interaction)
+        await self.forwarding.forward(self.message, self.forward)
         self.assertEqual(self.forward.await_count, 2)
         self.message.channel.send.assert_awaited_once()
 
@@ -161,7 +163,7 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(overrides=overrides):
                 interaction = SimpleNamespace(**(vars(self.interaction) | overrides))
                 self.assertTrue(
-                    await self.consent.handle_interaction(self.client, interaction)
+                    await self.forwarding.handle_interaction(self.client, interaction)
                 )
         self.staff_copy.delete.assert_not_awaited()
         self.assertEqual(
@@ -179,13 +181,13 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
         ]:
             self.interaction.custom_id = custom_id
             self.assertFalse(
-                await self.consent.handle_interaction(self.client, self.interaction)
+                await self.forwarding.handle_interaction(self.client, self.interaction)
             )
         self.staff_copy.delete.assert_not_awaited()
 
     async def test_already_deleted_copy_is_success(self):
         self.staff_copy.delete.side_effect = http_error(discord.NotFound, 10008, 404)
-        await self.consent.handle_interaction(self.client, self.interaction)
+        await self.forwarding.handle_interaction(self.client, self.interaction)
         self.interaction.edit_original_response.assert_awaited_once_with(
             content=UNFORWARDED, view=None
         )
@@ -193,12 +195,12 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_failure_retains_button_for_retry(self):
         self.staff_copy.delete.side_effect = http_error()
         with self.assertRaises(discord.Forbidden):
-            await self.consent.handle_interaction(self.client, self.interaction)
+            await self.forwarding.handle_interaction(self.client, self.interaction)
         edit = self.interaction.edit_original_response.await_args.kwargs
         self.assertIn("Please try the button again", edit["content"])
         self.assertNotIn("view", edit)
         self.staff_copy.delete.side_effect = None
-        await self.consent.handle_interaction(self.client, self.interaction)
+        await self.forwarding.handle_interaction(self.client, self.interaction)
         self.assertEqual(
             self.interaction.edit_original_response.await_args.kwargs["content"],
             UNFORWARDED,
@@ -223,7 +225,7 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
                 with (
                     self.subTest(handled=handled),
                     patch.object(
-                        client.dm_consent,
+                        client.dm_forwarding,
                         "handle_interaction",
                         new=AsyncMock(return_value=handled),
                     ),
@@ -241,7 +243,7 @@ class DmConsentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_pycord_interaction_deletes_exact_staff_copy_after_restart(self):
         client = bot.DaveBot(intents=discord.Intents.none())
-        client.dm_consent = DmConsent(900, self.path)
+        client.dm_forwarding = DmForwarding(900, self.path)
         bot_user = {
             "id": "789",
             "username": "DaveBot",

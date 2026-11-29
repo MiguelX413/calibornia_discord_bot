@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,7 +11,7 @@ from discord.utils import format_dt
 from emoji import emoji_list
 
 from .config import load_config
-from .dm_consent import DmConsent
+from .dm_forwarding import DmForwarding
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +43,6 @@ ROLES = {
 JOIN_LEAVE_MSG_CHANNEL = CHANNELS["general"]
 
 type MessageTarget = discord.abc.Messageable
-type EmojiResolver = Callable[
-    [], discord.Emoji | discord.PartialEmoji | discord.AppEmoji | None
-]
 type EmbedAuthor = discord.User | discord.Member
 type PollEmoji = str | discord.Emoji | discord.AppEmoji
 
@@ -72,7 +69,7 @@ def _role(guild: discord.Guild, role_id: int) -> discord.Role:
 
 
 def _emoji(name: str) -> discord.Emoji | discord.PartialEmoji | discord.AppEmoji:
-    emoji = EMOJIS[name]()
+    emoji = dave_bot.get_emoji(EMOJI_IDS[name])
     if emoji is None:
         raise RuntimeError(f"Emoji {name} is not available")
     return emoji
@@ -156,27 +153,27 @@ async def _on_message_react(bot: discord.Bot, message: discord.Message) -> None:
 
     triggered_emojis = _triggered_emojis(message.content)
     if message.channel.id == CHANNELS["spam"]:
-        reply = "".join(str(_emoji_by_factory(emoji)) for emoji in triggered_emojis)
+        reply = "".join(str(_emoji(emoji)) for emoji in triggered_emojis)
         if reply:
             await message.reply(reply)
         return
 
     for emoji in triggered_emojis:
-        await message.add_reaction(_emoji_by_factory(emoji))
+        await message.add_reaction(_emoji(emoji))
 
 
 class DaveBot(discord.Bot):
     def __init__(self, **options: Any) -> None:
         super().__init__(**options)
-        self.dm_consent = DmConsent(CHANNELS["davebot"])
+        self.dm_forwarding = DmForwarding(CHANNELS["davebot"])
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        if not await self.dm_consent.handle_interaction(self, interaction):
+        if not await self.dm_forwarding.handle_interaction(self, interaction):
             await super().on_interaction(interaction)
 
     async def on_message(self, message: discord.Message) -> None:
         await asyncio.gather(
-            self.dm_consent.forward(message, lambda: _forward_dm(self, message)),
+            self.dm_forwarding.forward(message, lambda: _forward_dm(self, message)),
             _on_message_react(self, message),
         )
 
@@ -208,16 +205,14 @@ class DaveBot(discord.Bot):
 
 dave_bot = DaveBot(intents=discord.Intents.all())
 
-EMOJIS: dict[str, EmojiResolver] = {
-    "vriska": lambda: dave_bot.get_emoji(1017263376361062490),
-    "thumbsupdirk": lambda: dave_bot.get_emoji(1016921360674598944),
-    "johndab": lambda: dave_bot.get_emoji(1023722986332749834),
-    "rosedab": lambda: dave_bot.get_emoji(1023722984680214528),
-    "davedab": lambda: dave_bot.get_emoji(1023722989298122824),
-    "jadedab": lambda: dave_bot.get_emoji(1023722987834331156),
+EMOJI_IDS = {
+    "vriska": 1017263376361062490,
+    "thumbsupdirk": 1016921360674598944,
+    "johndab": 1023722986332749834,
+    "rosedab": 1023722984680214528,
+    "davedab": 1023722989298122824,
+    "jadedab": 1023722987834331156,
 }
-
-EMOJI_NAMES_BY_FACTORY = {factory: name for name, factory in EMOJIS.items()}
 
 DEFAULT_JOIN_ROLE_NAMES = (
     "color_divider",
@@ -230,24 +225,12 @@ DEFAULT_JOIN_ROLE_NAMES = (
 )
 
 EMOJI_TRIGGERS = {
-    emoji: tuple(trigger.casefold() for trigger in triggers)
-    for emoji, triggers in [
-        (EMOJIS["vriska"], ("vriska", "serket")),
-        (EMOJIS["johndab"], ("john", "egbert")),
-        (EMOJIS["rosedab"], ("rose", "lalonde")),
-        (EMOJIS["davedab"], ("dave", "strider")),
-        (EMOJIS["jadedab"], ("jade", "harley")),
-    ]
+    "vriska": ("vriska", "serket"),
+    "johndab": ("john", "egbert"),
+    "rosedab": ("rose", "lalonde"),
+    "davedab": ("dave", "strider"),
+    "jadedab": ("jade", "harley"),
 }
-
-
-def _emoji_by_factory(
-    factory: EmojiResolver,
-) -> discord.Emoji | discord.PartialEmoji | discord.AppEmoji:
-    try:
-        return _emoji(EMOJI_NAMES_BY_FACTORY[factory])
-    except KeyError as exc:
-        raise RuntimeError("Emoji factory is not registered") from exc
 
 
 def non_bot_member_count(members: Iterable[discord.Member]) -> int:
@@ -261,7 +244,7 @@ def _first_trigger_position(message: str, triggers: Iterable[str]) -> int | None
     return min(matches, default=None)
 
 
-def _triggered_emojis(message: str) -> list[EmojiResolver]:
+def _triggered_emojis(message: str) -> list[str]:
     casefolded_message = message.casefold()
     matches = [
         (emoji, position)

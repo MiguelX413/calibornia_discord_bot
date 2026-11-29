@@ -4,8 +4,8 @@ import asyncio
 import os
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable
-from contextlib import closing
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -28,34 +28,38 @@ class DmNoticeStore:
     def __init__(self, path: str | Path) -> None:
         self.path = path
 
-    def _query(self, user_id: int, *, record: bool) -> bool:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         # Store snowflakes as TEXT to preserve unsigned IDs and match the Rust DB.
         with closing(sqlite3.connect(self.path, timeout=5)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS dm_notices "
                 "(user_id TEXT PRIMARY KEY NOT NULL)"
             )
-            if record:
-                connection.execute(
-                    "INSERT OR IGNORE INTO dm_notices (user_id) VALUES (?)",
-                    (str(user_id),),
-                )
-                return True
-            return (
-                connection.execute(
-                    "SELECT 1 FROM dm_notices WHERE user_id = ?", (str(user_id),)
-                ).fetchone()
-                is not None
+            yield connection
+
+    def _contains(self, user_id: int) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM dm_notices WHERE user_id = ?", (str(user_id),)
+            ).fetchone()
+            return row is not None
+
+    def _record(self, user_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO dm_notices (user_id) VALUES (?)",
+                (str(user_id),),
             )
 
     async def contains(self, user_id: int) -> bool:
-        return await asyncio.to_thread(self._query, user_id, record=False)
+        return await asyncio.to_thread(self._contains, user_id)
 
     async def record(self, user_id: int) -> None:
-        await asyncio.to_thread(self._query, user_id, record=True)
+        await asyncio.to_thread(self._record, user_id)
 
 
-class DmConsent:
+class DmForwarding:
     def __init__(self, staff_channel_id: int, path: str | Path | None = None) -> None:
         self.staff_channel_id = staff_channel_id
         if path is None:
