@@ -1,21 +1,26 @@
-"""DM forwarding notices and first-message undo."""
+"""DM forwarding notices and removal of staff copies."""
 
 import asyncio
+import logging
 import os
 import re
-import sqlite3
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from weakref import WeakValueDictionary
 
 import discord
 
+from .dm_store import DmStore
+
+logger = logging.getLogger(__name__)
+
 NOTICE = (
-    "Hey! Quick pesterlog heads-up: your DMs and attachments get forwarded to "
-    "the Calibornia staff. You can use the button below to delete the staff "
-    "copy of your first message, though someone may already have read or saved "
-    "it. Anything you send after this still gets forwarded."
+    "Hey! Pesterlog heads-up: your DMs and attachments go to Calibornia staff. "
+    "The button below removes their copy of your first message, but someone "
+    "may already have read or saved it.\n\n"
+    "Later DMs get forwarded too. For 30 days after each DM, deleting it while "
+    "I'm online removes its staff copy. Or use Apps → Remove staff copy in "
+    "the DM's right-click or long-press menu."
 )
 UNFORWARDED = (
     "All set! The staff copy of your first message is gone. "
@@ -24,39 +29,20 @@ UNFORWARDED = (
 )
 
 
-class DmNoticeStore:
-    def __init__(self, path: str | Path) -> None:
-        self.path = path
+async def _delete_staff_copy(
+    bot: discord.Bot, channel_id: int, message_id: int
+) -> None:
+    message = bot.get_partial_messageable(channel_id).get_partial_message(message_id)
+    await _delete_message(message)
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        # Store snowflakes as TEXT to preserve unsigned IDs and match the Rust DB.
-        with closing(sqlite3.connect(self.path, timeout=5)) as connection, connection:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS dm_notices "
-                "(user_id TEXT PRIMARY KEY NOT NULL)"
-            )
-            yield connection
 
-    def _contains(self, user_id: int) -> bool:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM dm_notices WHERE user_id = ?", (str(user_id),)
-            ).fetchone()
-            return row is not None
-
-    def _record(self, user_id: int) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO dm_notices (user_id) VALUES (?)",
-                (str(user_id),),
-            )
-
-    async def contains(self, user_id: int) -> bool:
-        return await asyncio.to_thread(self._contains, user_id)
-
-    async def record(self, user_id: int) -> None:
-        await asyncio.to_thread(self._record, user_id)
+async def _delete_message(message: discord.Message | discord.PartialMessage) -> None:
+    try:
+        # Pycord types this alias as Message.delete, even on PartialMessage.
+        await message.delete()  # type: ignore[misc]
+    except discord.NotFound as exc:
+        if exc.code != 10008:  # Unknown Message means the copy is already gone.
+            raise
 
 
 class DmForwarding:
@@ -64,23 +50,52 @@ class DmForwarding:
         self.staff_channel_id = staff_channel_id
         if path is None:
             path = os.getenv("DM_NOTICE_DB_PATH", "dm-notices.sqlite3")
-        self.store = DmNoticeStore(path)
-        self._users: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self.store = DmStore(path)
+        self._user_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def forward(
         self,
         message: discord.Message,
-        forward: Callable[[], Awaitable[discord.Message]],
+        send_to_staff: Callable[[], Awaitable[discord.Message]],
     ) -> None:
         if message.author.bot or message.guild is not None:
             return
-        lock = self._users.setdefault(message.author.id, asyncio.Lock())
+        lock = self._user_locks.setdefault(message.author.id, asyncio.Lock())
         async with lock:
-            if await self.store.contains(message.author.id):
-                await forward()
+            if await self.store.deletion_requested(message.id, message.channel.id):
                 return
-            notice = await message.channel.send(NOTICE)
-            forwarded = await forward()
+            if await self.store.staff_copy(
+                message.id, message.author.id, message.channel.id
+            ):
+                return
+            notice = None
+            if not await self.store.has_notice(message.author.id):
+                notice = await message.channel.send(NOTICE)
+            forwarded = await send_to_staff()
+            try:
+                await self.store.record_forward(
+                    message.id,
+                    message.author.id,
+                    message.channel.id,
+                    self.staff_channel_id,
+                    forwarded.id,
+                )
+            except Exception:
+                # Don't leave a copy that the sender cannot remove.
+                await _delete_message(forwarded)
+                raise
+            if await self.store.deletion_requested(message.id, message.channel.id):
+                try:
+                    await _delete_message(forwarded)
+                    await self.store.clear_deletion(message.id, message.channel.id)
+                except discord.HTTPException as exc:
+                    logger.warning(
+                        "Couldn't remove deleted DM %s's staff copy: %s",
+                        message.id,
+                        exc,
+                    )
+            if notice is None:
+                return
             view = discord.ui.View(timeout=None)
             view.add_item(
                 discord.ui.Button(
@@ -91,14 +106,103 @@ class DmForwarding:
             )
             try:
                 await notice.edit(view=view)
+                await self.store.record_notice(message.author.id)
             except Exception:
                 # Do not keep a first staff copy without the promised undo.
-                await forwarded.delete()
+                await _delete_message(forwarded)
                 raise
             finally:
                 # Interactions are handled by custom_id, not an in-memory view.
                 view.stop()
-            await self.store.record(message.author.id)
+
+    async def message_deleted(
+        self, bot: discord.Bot, event: discord.RawMessageDeleteEvent
+    ) -> None:
+        if event.guild_id is not None:
+            return
+        # Save the request first: forwarding may not have saved its mapping yet.
+        await self.store.record_deletion(event.message_id, event.channel_id)
+        staff_copy = await self.store.staff_copy(
+            event.message_id, user_id=None, channel_id=event.channel_id
+        )
+        if staff_copy is not None:
+            try:
+                await _delete_staff_copy(
+                    bot, staff_copy.channel_id, staff_copy.message_id
+                )
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Couldn't remove deleted DM %s's staff copy: %s",
+                    event.message_id,
+                    exc,
+                )
+                return
+            await self.store.clear_deletion(event.message_id, event.channel_id)
+
+    async def maintain(self, bot: discord.Bot) -> None:
+        await self.store.prune()
+        for deletion in await self.store.pending_deletions():
+            try:
+                await _delete_staff_copy(
+                    bot, deletion.staff_channel_id, deletion.staff_message_id
+                )
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Couldn't retry staff-copy removal for DM %s: %s",
+                    deletion.message_id,
+                    exc,
+                )
+                continue
+            await self.store.clear_deletion(deletion.message_id, deletion.channel_id)
+
+    async def remove_staff_copy(
+        self, ctx: discord.ApplicationContext, message: discord.Message
+    ) -> None:
+        if ctx.guild is not None or message.guild is not None:
+            await ctx.respond("Use this on a DM you sent me!", ephemeral=True)
+            return
+        if message.author.id != ctx.user.id or message.channel.id != ctx.channel_id:
+            await ctx.respond(
+                "You can only remove staff copies of your own DMs to me.",
+                ephemeral=True,
+            )
+            return
+        await ctx.defer(ephemeral=True)
+        lock = self._user_locks.setdefault(ctx.user.id, asyncio.Lock())
+        async with lock:
+            staff_copy = await self.store.staff_copy(
+                message.id, ctx.user.id, ctx.channel_id
+            )
+            if staff_copy is None:
+                await ctx.edit(
+                    content=(
+                        "I don't have a staff copy recorded for that one. "
+                        "I only keep the links for 30 days. If it's an older DM, "
+                        "try its first-message button if you have one."
+                    )
+                )
+                return
+            try:
+                await _delete_staff_copy(
+                    ctx.bot, staff_copy.channel_id, staff_copy.message_id
+                )
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Couldn't remove staff copy of DM %s: %s", message.id, exc
+                )
+                await ctx.edit(
+                    content=(
+                        "Oops, I couldn't remove the staff copy. "
+                        "Please try again in a bit, or ask staff for a hand "
+                        "if it keeps happening."
+                    )
+                )
+                return
+        await ctx.edit(
+            content=(
+                "Staff copy deleted! Someone may already have read or saved it, though."
+            )
+        )
 
     async def handle_interaction(
         self, bot: discord.Bot, interaction: discord.Interaction
@@ -125,18 +229,13 @@ class DmForwarding:
             )
             return True
         await interaction.response.defer()
-        forwarded = bot.get_partial_messageable(
-            self.staff_channel_id
-        ).get_partial_message(forwarded_id)
         try:
-            # Pycord types this alias as Message.delete, even on PartialMessage.
-            await forwarded.delete()  # type: ignore[misc]
-        except discord.HTTPException as exc:
-            if not (isinstance(exc, discord.NotFound) and exc.code == 10008):
-                await interaction.edit_original_response(
-                    content=f"{NOTICE}\n\nOops, I couldn't delete the staff copy. "
-                    "Please try the button again."
-                )
-                raise
+            await _delete_staff_copy(bot, self.staff_channel_id, forwarded_id)
+        except discord.HTTPException:
+            await interaction.edit_original_response(
+                content=f"{NOTICE}\n\nOops, I couldn't delete the staff copy. "
+                "Please try the button again."
+            )
+            raise
         await interaction.edit_original_response(content=UNFORWARDED, view=None)
         return True

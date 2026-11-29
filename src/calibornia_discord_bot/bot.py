@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import asyncio
 import logging
+import sqlite3
 from collections.abc import Iterable, Sequence
 from typing import Any
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord.utils import format_dt
 from emoji import emoji_list
 
@@ -213,6 +214,27 @@ class DaveBot(discord.Bot):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if not await self.dm_forwarding.handle_interaction(self, interaction):
             await super().on_interaction(interaction)
+
+    async def on_raw_message_delete(self, event: discord.RawMessageDeleteEvent) -> None:
+        await self.dm_forwarding.message_deleted(self, event)
+
+    async def on_ready(self) -> None:
+        if not self._dm_maintenance.is_running():
+            self._dm_maintenance.start()
+
+    @tasks.loop(hours=1)
+    async def _dm_maintenance(self) -> None:
+        try:
+            await self.dm_forwarding.maintain(self)
+        except (sqlite3.Error, discord.HTTPException) as exc:
+            logger.warning("Couldn't clean up DM mappings: %s", exc)
+
+    async def close(self) -> None:
+        self._dm_maintenance.cancel()
+        task = self._dm_maintenance.get_task()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await super().close()
 
     async def on_application_command_error(
         self, ctx: discord.ApplicationContext, error: Exception
@@ -640,6 +662,17 @@ async def _add_reactions_in_order(
 ) -> None:
     for emoji in emojis:
         await message.add_reaction(emoji)
+
+
+@dave_bot.message_command(
+    name="Remove staff copy",
+    contexts={discord.InteractionContextType.bot_dm},
+    integration_types={discord.IntegrationType.guild_install},
+)
+async def remove_staff_copy(
+    ctx: discord.ApplicationContext, message: discord.Message
+) -> None:
+    await dave_bot.dm_forwarding.remove_staff_copy(ctx, message)
 
 
 @dave_bot.message_command(name="Poll", guild_ids=[GUILD])
