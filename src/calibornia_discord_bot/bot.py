@@ -142,7 +142,7 @@ async def _forward_dm(bot: discord.Bot, message: discord.Message) -> discord.Mes
     except discord.errors.Forbidden:
         return await channel.send(
             content=(
-                "Message contained sticker which cannot be sent here.\n"
+                "Couldn't forward this sticker, but here's the rest of the message.\n"
                 f"Stickers: {message.stickers}"
             ),
             embed=embed,
@@ -425,7 +425,7 @@ class VerificationView(discord.ui.View):
             raise RuntimeError("Verification interaction must have a user")
         if _has_role(self.member, ROLES["member"]):
             await interaction.response.send_message(
-                "User already verified",
+                "They're already verified! :)",
                 ephemeral=True,
             )
             return
@@ -435,9 +435,7 @@ class VerificationView(discord.ui.View):
             self.member.remove_roles(_role(interaction.guild, ROLES["unverified"])),
         )
         await asyncio.gather(
-            self.member.send(
-                "Congratulations, you're now verified! Welcome to the server!"
-            ),
+            self.member.send("You're verified! Welcome to Calibornia! :)"),
             interaction.response.send_message(
                 str(_emoji("thumbsupdirk")),
                 ephemeral=True,
@@ -460,14 +458,14 @@ async def _verify(
         await ctx.respond("You can't verify me!", ephemeral=True)
         return
     if not isinstance(member, discord.Member):
-        await ctx.respond("User no longer in the server", ephemeral=True)
+        await ctx.respond("Looks like they've left the server.", ephemeral=True)
         return
     if _has_role(member, ROLES["member"]):
-        await ctx.respond("User already verified", ephemeral=True)
+        await ctx.respond("They're already verified! :)", ephemeral=True)
         return
     if message is None:
         await ctx.respond(
-            "Are you sure you want to verify this user without an intro?",
+            "Verify them without an intro?",
             ephemeral=True,
             view=VerificationView(member),
         )
@@ -478,7 +476,7 @@ async def _verify(
         member.remove_roles(_role(ctx.guild, ROLES["unverified"])),
     )
     await asyncio.gather(
-        member.send("Congratulations, you're now verified! Welcome to the server!"),
+        member.send("You're verified! Welcome to Calibornia! :)"),
         ctx.respond(str(_emoji("thumbsupdirk")), ephemeral=True),
         _text_channel(dave_bot, CHANNELS["modlog"]).send(
             f"{ctx.user.mention} verified {member.mention}",
@@ -536,7 +534,7 @@ async def list_unverified(ctx: discord.ApplicationContext) -> None:
 
 @dave_bot.slash_command(
     name="member_count",
-    description="The amount of non-bot members.",
+    description="Counts Calibornia’s non-robotic residents.",
 )
 async def member_count(ctx: discord.ApplicationContext) -> None:
     if ctx.guild is None:
