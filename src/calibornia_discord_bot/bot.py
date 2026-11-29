@@ -11,6 +11,7 @@ from discord.utils import format_dt
 from emoji import emoji_list
 
 from .config import load_config
+from .dm_consent import DmConsent
 
 GUILD = 980962249550213170
 
@@ -116,19 +117,16 @@ def _new_message_embed(message: discord.Message) -> discord.Embed:
     return embed
 
 
-async def _on_message_forward(bot: discord.Bot, message: discord.Message) -> None:
-    if bot.application_id == message.author.id or message.guild is not None:
-        return
-
+async def _forward_dm(bot: discord.Bot, message: discord.Message) -> discord.Message:
     embed = _new_message_embed(message)
     files = [
         await attachment.to_file(use_cached=True) for attachment in message.attachments
     ]
     channel = _text_channel(bot, CHANNELS["davebot"])
     try:
-        await channel.send(embed=embed, files=files, stickers=message.stickers)
+        return await channel.send(embed=embed, files=files, stickers=message.stickers)
     except discord.errors.Forbidden:
-        await channel.send(
+        return await channel.send(
             content=(
                 "Message contained sticker which cannot be sent here.\n"
                 f"Stickers: {message.stickers}"
@@ -154,9 +152,17 @@ async def _on_message_react(bot: discord.Bot, message: discord.Message) -> None:
 
 
 class DaveBot(discord.Bot):
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+        self.dm_consent = DmConsent(CHANNELS["davebot"])
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        if not await self.dm_consent.handle_interaction(self, interaction):
+            await super().on_interaction(interaction)
+
     async def on_message(self, message: discord.Message) -> None:
         await asyncio.gather(
-            _on_message_forward(self, message),
+            self.dm_consent.forward(message, lambda: _forward_dm(self, message)),
             _on_message_react(self, message),
         )
 

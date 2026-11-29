@@ -13,3 +13,5 @@ __pycache__/
 
 # Local bot runtime state
 bot-state.pkl
+dm-notices.sqlite3
+dm-notices.sqlite3-*

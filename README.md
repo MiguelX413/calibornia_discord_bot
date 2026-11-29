@@ -34,3 +34,16 @@ Notes:
 - Runtime code now lives under `src/calibornia_discord_bot/`.
 - The bot accepts `TOKEN` and still falls back to the older lowercase `token` environment variable.
 - `pyproject.toml` and `uv.lock` are the source of truth for dependencies.
+
+DM forwarding:
+
+- On a user's first DM, the bot discloses that messages and attachments are
+  forwarded to staff and offers an **Unforward first message** button.
+- The button deletes that first staff copy, including its attachments. Staff may
+  already have read or saved it. Further DMs continue to be forwarded.
+- Notice recipients are saved in `dm-notices.sqlite3`. Set `DM_NOTICE_DB_PATH`
+  to use another writable file with an existing parent directory. Preserve this
+  database across deployments to avoid repeating notices. Existing users receive
+  the notice on their next DM after deployment; buttons work after bot restarts.
+
+Run the offline feature tests with `uv run python -m unittest discover -s tests -v`.
